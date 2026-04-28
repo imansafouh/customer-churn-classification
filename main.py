@@ -26,6 +26,8 @@ class DataPreprocessor:
     def __init__(self):
         self.scaler = StandardScaler()
         self.selector = None
+        self.encoders = {}
+        self.feature_columns = None
         
     def load_and_clean(self, path):
         """Load data and perform basic cleaning"""
@@ -36,25 +38,42 @@ class DataPreprocessor:
         df.drop('customerID', axis=1, inplace=True)
         return df
     
-    def encode_features(self, df):
+    def encode_features(self, df, is_training=True):
         """Separate target and encode categorical variables"""
-        y = df['Churn'].map({'Yes': 1, 'No': 0})
-        X = df.drop('Churn', axis=1)
+        if 'Churn' in df.columns:
+            y = df['Churn'].map({'Yes': 1, 'No': 0})
+            X = df.drop('Churn', axis=1)
+        else:
+            y = None
+            X = df.copy()
         
-        self.encoders = {}
+        if is_training:
+            self.encoders = {}
+            self.feature_columns = X.columns.tolist()
 
         for col in X.select_dtypes(include=['object', 'string']).columns:
-            le = LabelEncoder()
-            X[col] = le.fit_transform(X[col])
-            self.encoders[col] = le
+            if is_training:
+                le = LabelEncoder()
+                X[col] = le.fit_transform(X[col])
+                self.encoders[col] = le
+            else:
+                if col in self.encoders:
+                    # Handle unseen categories
+                    le = self.encoders[col]
+                    X[col] = X[col].map(lambda x: x if x in le.classes_ else le.classes_[0])
+                    X[col] = le.transform(X[col])
 
         X.fillna(X.median(), inplace=True)
-        return X.values, y.values
+        
+        if y is not None:
+            return X.values, y.values
+        else:
+            return X.values
     
     def remove_outliers(self, X, y, threshold=3):
         """Remove outliers using Z-score method"""
         numeric_mask = np.isfinite(X).all(axis=1)
-        z_scores = np.abs(stats.zscore(X[:, :]))  # ideally only numeric features
+        z_scores = np.abs(stats.zscore(X[:, :]))
         mask = (z_scores < threshold).all(axis=1)
         return X[mask], y[mask]
     
@@ -212,9 +231,66 @@ class Visualizer:
         plt.show()
 
 # =============================
+# PREDICTION
+# =============================
+def predict_from_dataframe(df, preprocessor, model):
+    """Run prediction on an in-memory DataFrame using a fitted preprocessor + model."""
+    new_customers = df.copy()
+    original_data = new_customers.copy()
+
+    if 'TotalCharges' in new_customers.columns:
+        new_customers['TotalCharges'] = pd.to_numeric(
+            new_customers['TotalCharges'],
+            errors='coerce'
+        )
+        new_customers['TotalCharges'].fillna(0, inplace=True)
+
+    for col in preprocessor.feature_columns:
+        if col not in new_customers.columns:
+            new_customers[col] = np.nan
+
+    new_customers = new_customers[preprocessor.feature_columns]
+
+    X_new = preprocessor.encode_features(new_customers, is_training=False)
+    X_new_scaled = preprocessor.scaler.transform(X_new)
+    X_new_selected = preprocessor.selector.transform(X_new_scaled)
+
+    y_pred, y_pred_proba = model.predict(X_new_selected)
+
+    results = original_data.copy()
+    results['Churn_Prediction'] = ['Yes' if pred == 1 else 'No' for pred in y_pred]
+    results['Churn_Probability'] = np.round(y_pred_proba * 100, 2)
+    results['Risk_Level'] = results['Churn_Probability'].apply(
+        lambda x: 'High' if x >= 70 else ('Medium' if x >= 40 else 'Low')
+    )
+
+    return results
+
+
+def predict_from_txt_file(file_path, preprocessor, model):
+    print("\n" + "=" * 70)
+    print("PREDICTING CHURN FROM FILE")
+    print("=" * 70)
+
+    new_customers = pd.read_csv(file_path)
+
+    print(f"\nLoaded {len(new_customers)} customer(s) from file")
+    print("\nInput data:")
+    print(new_customers)
+
+    results = predict_from_dataframe(new_customers, preprocessor, model)
+
+    print("\n" + "=" * 70)
+    print("PREDICTION RESULTS")
+    print("=" * 70)
+    print(results[['Churn_Prediction', 'Churn_Probability', 'Risk_Level']])
+
+    return results
+
+# =============================
 # MAIN PIPELINE
 # =============================
-def run_pipeline(data_path):
+def run_pipeline(data_path, new_customers_file=None):
     """Execute complete pipeline"""
     print("Starting Customer Churn Prediction Pipeline...\n")
     
@@ -224,7 +300,7 @@ def run_pipeline(data_path):
     
     # Load and preprocess
     df = preprocessor.load_and_clean(data_path)
-    X, y = preprocessor.encode_features(df)
+    X, y = preprocessor.encode_features(df, is_training=True)
     X, y = preprocessor.remove_outliers(X, y)
     
     # Train/Test Split (80/20)
@@ -244,7 +320,7 @@ def run_pipeline(data_path):
     # Train model
     model.train(X_train, y_train)
     
-    # Predict on new values (test set)
+    # Predict on test set
     y_pred, y_pred_proba = model.predict(X_test)
     
     # Evaluate
@@ -254,10 +330,21 @@ def run_pipeline(data_path):
     Visualizer.plot_results(y_test, y_pred, y_pred_proba, metrics)
     
     print("\n✓ Pipeline completed successfully!")
-    return model, metrics
+    
+    # Predict new customers if file provided
+    if new_customers_file:
+        prediction_results = predict_from_txt_file(
+            new_customers_file,
+            preprocessor,
+            model
+        )
+        return model, metrics, prediction_results
+    
+    return model, metrics, preprocessor
 
 # =============================
 # RUN
 # =============================
 if __name__ == "__main__":
-    model, metrics = run_pipeline("data/telco-custonmer-churn.csv")
+    # Train the model
+    model, metrics, preprocessor = run_pipeline("data/telco-customer-churn.csv", "data/input-data.csv")
